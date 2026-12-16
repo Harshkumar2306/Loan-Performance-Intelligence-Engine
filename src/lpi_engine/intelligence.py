@@ -175,10 +175,11 @@ def competing_risk_curves(panel: pd.DataFrame, horizon: int = 24) -> pd.DataFram
         km_s[t] = km_survival
         km_var_t[t] = km_var
 
-    # --- Pass 2: Aalen variance estimator for each CIF at each horizon ----
-    def aalen_variance(event_k: dict, event_j: dict, cif_k: dict, cif_final: float) -> float:
+    # --- Pass 2: Aalen variance estimator for each CIF at time t ----
+    def aalen_variance(event_k: dict, event_j: dict, cif_k: dict, horizon_t: int) -> float:
         var = 0.0
-        for u in range(1, horizon + 1):
+        cif_t = cif_k[horizon_t]
+        for u in range(1, horizon_t + 1):
             n = n_at[u]
             if n <= 0:
                 continue
@@ -187,7 +188,7 @@ def competing_risk_curves(panel: pd.DataFrame, horizon: int = 24) -> pd.DataFram
             if dk > 0 and n > dk:
                 var += s2 * dk * (n - dk) / n ** 3
             if dj > 0 and n > dj:
-                delta = cif_final - cif_k[u]
+                delta = cif_t - cif_k[u]
                 var += s2 * (delta ** 2) * dj * (n - dj) / n ** 3
                 if dk > 0:
                     var -= 2 * s2 * delta * dk * dj / n ** 3
@@ -195,8 +196,8 @@ def competing_risk_curves(panel: pd.DataFrame, horizon: int = 24) -> pd.DataFram
 
     out = []
     for t in range(1, horizon + 1):
-        var_def = aalen_variance(d_def, d_pre, cif_def, cif_def[horizon])
-        var_pre = aalen_variance(d_pre, d_def, cif_pre, cif_pre[horizon])
+        var_def = aalen_variance(d_def, d_pre, cif_def, t)
+        var_pre = aalen_variance(d_pre, d_def, cif_pre, t)
         km_lo = max(km_s[t] - 1.96 * np.sqrt(km_var_t[t]), 0.0)
         km_hi = min(km_s[t] + 1.96 * np.sqrt(km_var_t[t]), 1.0)
         out.append({
@@ -244,8 +245,16 @@ def anomaly_scores(df: pd.DataFrame, quality: pd.DataFrame, seed: int) -> pd.Dat
         X = df[cols].apply(pd.to_numeric, errors="coerce")
         X = X.fillna(X.median())
         scaled = RobustScaler().fit_transform(X)
-        raw = -IsolationForest(n_estimators=200, contamination="auto", random_state=seed).fit_predict(scaled)
-        iso = pd.Series((raw + 1) / 2, index=df.index)  # 1 = flagged
+        iso_model = IsolationForest(n_estimators=200, contamination="auto", random_state=seed).fit(scaled)
+        raw_df = -iso_model.decision_function(scaled)  # >0 = anomalous, <=0 = inlier
+        pos_scale = max(float(np.percentile(np.maximum(raw_df, 0.0), 95)), 0.05)
+        neg_scale = max(float(np.percentile(np.maximum(-raw_df, 0.0), 95)), 0.05)
+        continuous_iso = np.where(
+            raw_df > 0,
+            0.55 + 0.45 * (1.0 - np.exp(-raw_df / pos_scale)),
+            0.45 * np.exp(raw_df / neg_scale),
+        )
+        iso = pd.Series(np.clip(continuous_iso, 0.0, 1.0), index=df.index)
         robust_z = pd.DataFrame(np.abs(scaled), columns=cols, index=df.index)
     else:
         # Tiny frames (< 20 rows) cannot support a stable Isolation Forest / robust scaler;
@@ -305,18 +314,38 @@ DEFAULT_SCENARIOS = [
 ]
 
 
+def _scenario_key(s: dict) -> tuple[float, float, float, float, float]:
+    return (
+        float(s.get("credit_score_shock", 0) or 0),
+        float(s.get("prepayment_uplift", 0) or 0),
+        float(s.get("ltv_shock", 0) or 0),
+        float(s.get("interest_rate_shock", 0) or 0),
+        float(s.get("dpd_shock", 0) or 0),
+    )
+
+
 def _scored_frame(test: pd.DataFrame, models: dict, features: list[str], credit_shock: float,
-                  prepayment_uplift: float) -> pd.DataFrame:
+                  prepayment_uplift: float, ltv_shock: float = 0.0, rate_shock: float = 0.0,
+                  dpd_shock: float = 0.0) -> pd.DataFrame:
     x = test[features].copy()
-    for col in ("credit_score", "credit_score_numeric"):
-        if col in x.columns:
-            x[col] = pd.to_numeric(x[col], errors="coerce") + credit_shock
+    if credit_shock:
+        for col in ("credit_score", "credit_score_numeric"):
+            if col in x.columns:
+                x[col] = pd.to_numeric(x[col], errors="coerce") + credit_shock
+    if ltv_shock:
+        for col in ("ltv", "ltv_numeric"):
+            if col in x.columns:
+                x[col] = pd.to_numeric(x[col], errors="coerce") + ltv_shock
+    if rate_shock and "interest_rate" in x.columns:
+        x["interest_rate"] = pd.to_numeric(x["interest_rate"], errors="coerce") + rate_shock
+    if dpd_shock and "days_past_due" in x.columns:
+        x["days_past_due"] = (pd.to_numeric(x["days_past_due"], errors="coerce") + dpd_shock).clip(lower=0)
     out = test.copy()
     for target, model in models.items():
         if target in ("next_state", "exception_type"):
             continue
         out[target.replace("_flag", "_prob")] = model.predict_proba(x)[:, 1]
-    for col in ("next_12m_default_prob", "next_3m_delinquency_prob", "next_12m_prepayment_prob"):
+    for col in ("next_12m_default_prob", "next_3m_delinquency_prob", "next_6m_delinquency_prob", "next_12m_prepayment_prob"):
         if col not in out.columns:
             out[col] = 0.0
     out["next_12m_prepayment_prob"] = np.clip(out["next_12m_prepayment_prob"] + prepayment_uplift, 0, 1)
@@ -325,20 +354,20 @@ def _scored_frame(test: pd.DataFrame, models: dict, features: list[str], credit_
 
 def scenario_cache(test: pd.DataFrame, models: dict, features: list[str],
                    scenarios: pd.DataFrame | None) -> dict:
-    """Precompute the scored frame once per unique (credit shock, prepay uplift) combination,
+    """Precompute the scored frame once per unique scenario shock tuple,
     so `scenario_table` / `scenario_drivers` / `scenario_monte_carlo` never re-run models."""
     scenario_rows = scenarios.to_dict("records") if scenarios is not None else DEFAULT_SCENARIOS
     cache = {}
     for s in scenario_rows:
-        key = (float(s.get("credit_score_shock", 0) or 0), float(s.get("prepayment_uplift", 0) or 0))
+        key = _scenario_key(s)
         if key not in cache:
-            cache[key] = _scored_frame(test, models, features, key[0], key[1])
+            cache[key] = _scored_frame(test, models, features, *key)
     return cache
 
 
 def _cached_frame(cache: dict, s: dict, test: pd.DataFrame, models: dict, features: list[str]) -> pd.DataFrame:
-    key = (float(s.get("credit_score_shock", 0) or 0), float(s.get("prepayment_uplift", 0) or 0))
-    return cache[key] if key in cache else _scored_frame(test, models, features, key[0], key[1])
+    key = _scenario_key(s)
+    return cache[key] if key in cache else _scored_frame(test, models, features, *key)
 
 
 def scenario_table(test: pd.DataFrame, models: dict, features: list[str],
@@ -348,8 +377,7 @@ def scenario_table(test: pd.DataFrame, models: dict, features: list[str],
     scenario_rows = scenarios.to_dict("records") if scenarios is not None else DEFAULT_SCENARIOS
     for s in scenario_rows:
         tmp = _cached_frame(cache, s, test, models, features) if cache is not None \
-            else _scored_frame(test, models, features, float(s.get("credit_score_shock", 0) or 0),
-                               float(s.get("prepayment_uplift", 0) or 0))
+            else _scored_frame(test, models, features, *_scenario_key(s))
         tmp["vintage_year"] = (pd.to_datetime(tmp["origination_month"], errors="coerce").dt.year.astype("string")
                                if "origination_month" in tmp else pd.Series("unknown", index=tmp.index))
         for segment in [c for c in segment_columns if c in tmp.columns]:
@@ -372,8 +400,7 @@ def scenario_drivers(test: pd.DataFrame, models: dict, features: list[str],
     def frame_for(s: dict) -> pd.DataFrame:
         if cache is not None:
             return _cached_frame(cache, s, test, models, features)
-        return _scored_frame(test, models, features, float(s.get("credit_score_shock", 0) or 0),
-                             float(s.get("prepayment_uplift", 0) or 0))
+        return _scored_frame(test, models, features, *_scenario_key(s))
 
     base = frame_for(scenario_rows[0])
     base_default = base["next_12m_default_prob"].mean()
@@ -384,8 +411,12 @@ def scenario_drivers(test: pd.DataFrame, models: dict, features: list[str],
             continue
         credit = float(s.get("credit_score_shock", 0) or 0)
         uplift = float(s.get("prepayment_uplift", 0) or 0)
+        ltv_s = float(s.get("ltv_shock", 0) or 0)
+        rate_s = float(s.get("interest_rate_shock", 0) or 0)
+        dpd_s = float(s.get("dpd_shock", 0) or 0)
         total = frame_for(s)
-        only_credit = frame_for({"credit_score_shock": credit, "prepayment_uplift": 0.0})
+        only_credit = frame_for({"credit_score_shock": credit, "prepayment_uplift": 0.0,
+                                 "ltv_shock": ltv_s, "interest_rate_shock": rate_s, "dpd_shock": dpd_s})
         out.append({
             "scenario": s.get("scenario"),
             "baseline_default_rate": round(float(base_default), 5),
@@ -414,7 +445,7 @@ def stress_sensitivity_by_cluster(cache: dict, test: pd.DataFrame, scenarios: pd
     present_cols = [c for c in cluster_cols if c in test.columns]
     if not present_cols:
         return pd.DataFrame()
-    base_key = (0.0, 0.0)
+    base_key = (0.0, 0.0, 0.0, 0.0, 0.0)
     base_frame = cache.get(base_key)
     if base_frame is None:
         return pd.DataFrame()
@@ -424,7 +455,7 @@ def stress_sensitivity_by_cluster(cache: dict, test: pd.DataFrame, scenarios: pd
         name = str(s.get("scenario"))
         if name == "Base":
             continue
-        key = (float(s.get("credit_score_shock", 0) or 0), float(s.get("prepayment_uplift", 0) or 0))
+        key = _scenario_key(s)
         frame = cache.get(key)
         if frame is None:
             continue
@@ -464,13 +495,12 @@ def scenario_monte_carlo(test: pd.DataFrame, models: dict, features: list[str],
                                                                  random_state=int(rng.integers(1, 2**31))).mean()
                         for _ in range(n_sims)]
         else:
-            credit = float(s.get("credit_score_shock", 0) or 0)
-            uplift = float(s.get("prepayment_uplift", 0) or 0)
+            credit, uplift, ltv_s, rate_s, dpd_s = _scenario_key(s)
             sims, sims_pre = [], []
             for _ in range(n_sims):
                 idx = rng.choice(test.index, size=min(sample, len(test)), replace=True)
                 sample_frame = test.loc[idx]
-                scored = _scored_frame(sample_frame, models, features, credit, uplift)
+                scored = _scored_frame(sample_frame, models, features, credit, uplift, ltv_s, rate_s, dpd_s)
                 sims.append(scored["next_12m_default_prob"].mean())
                 sims_pre.append(scored["next_12m_prepayment_prob"].mean())
         sims = np.array(sims)
@@ -486,3 +516,38 @@ def scenario_monte_carlo(test: pd.DataFrame, models: dict, features: list[str],
             "simulations": n_sims,
         })
     return pd.DataFrame(out)
+
+
+def scenario_portfolio_summary(cache: dict, test: pd.DataFrame, models: dict, features: list[str],
+                               scenarios: pd.DataFrame | None, lgd: float = 0.45) -> list[dict]:
+    """Portfolio-level summary metrics for every scenario (used by the interactive Scenario Lab)."""
+    scenario_rows = scenarios.to_dict("records") if scenarios is not None else DEFAULT_SCENARIOS
+    rows = []
+    base_def = base_del = base_pre = base_el = None
+    for s in scenario_rows:
+        frame = _cached_frame(cache, s, test, models, features)
+        mean_def = float(frame["next_12m_default_prob"].mean())
+        mean_del = float(frame["next_3m_delinquency_prob"].mean())
+        mean_pre = float(frame["next_12m_prepayment_prob"].mean())
+        high_risk_pct = float((frame["next_12m_default_prob"] >= 0.15).mean())
+        bal = pd.to_numeric(frame.get("current_balance", pd.Series(0.0, index=frame.index)), errors="coerce").clip(lower=0).fillna(0)
+        exp_loss = float((bal * frame["next_12m_default_prob"] * lgd).sum())
+        total_bal = float(bal.sum())
+        if base_def is None:
+            base_def, base_del, base_pre, base_el = mean_def, mean_del, mean_pre, exp_loss
+        rows.append({
+            "scenario": str(s.get("scenario", "unnamed")),
+            "credit_score_shock": float(s.get("credit_score_shock", 0) or 0),
+            "prepayment_uplift": float(s.get("prepayment_uplift", 0) or 0),
+            "mean_default_rate": round(mean_def, 5),
+            "mean_delinquency_rate": round(mean_del, 5),
+            "mean_prepayment_rate": round(mean_pre, 5),
+            "delta_default_pp": round((mean_def - base_def) * 100, 3),
+            "delta_delinquency_pp": round((mean_del - base_del) * 100, 3),
+            "delta_prepayment_pp": round((mean_pre - base_pre) * 100, 3),
+            "high_risk_share": round(high_risk_pct, 4),
+            "expected_loss_usd": round(exp_loss, 2),
+            "delta_expected_loss_usd": round(exp_loss - base_el, 2),
+            "total_upb_usd": round(total_bal, 2),
+        })
+    return rows

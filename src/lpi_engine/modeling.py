@@ -220,11 +220,19 @@ def fit_binary(Xtr: pd.DataFrame, ytr: pd.Series, Xva: pd.DataFrame, yva: pd.Ser
     improved.fit(Xtr, ytr)
     pi = improved.predict_proba(Xva)[:, 1]
 
+    rf_cal_diag, rf_cal_tbl = calibration_diagnostics(yva, pb, cfg.get("calibration_bins", 10))
+    hgb_cal_diag, hgb_cal_tbl = calibration_diagnostics(yva, pi, cfg.get("calibration_bins", 10))
+
     metrics = {
         "baseline_rf": binary_metrics(yva, pb),
         "calibrated_hgb": binary_metrics(yva, pi),
         "recall_at_fixed_precision": recall_at_fixed_precision(yva, pi, cfg.get("operating_precision", 0.6)),
-        "calibration": calibration_diagnostics(yva, pi, cfg.get("calibration_bins", 10))[0],
+        "calibration": hgb_cal_diag,
+        "baseline_calibration": rf_cal_diag,
+        "calibration_curves": {
+            "baseline_rf": rf_cal_tbl.to_dict("records") if not rf_cal_tbl.empty else [],
+            "calibrated_hgb": hgb_cal_tbl.to_dict("records") if not hgb_cal_tbl.empty else [],
+        },
         "fit_event_rate": round(float(ytr.mean()), 4),
         "valid_event_rate": round(float(yva.mean()), 4),
         "roc_auc_ci": metric_bootstrap_ci(yva, pi, roc_auc_score, cfg.get("bootstrap_samples", 400), seed),
@@ -257,9 +265,13 @@ def fit_binary(Xtr: pd.DataFrame, ytr: pd.Series, Xva: pd.DataFrame, yva: pd.Ser
                 method="sigmoid", cv=cfg["calibration_cv"]))])
             lgbm.fit(Xtr, ytr)
             pl = lgbm.predict_proba(Xva)[:, 1]
+            lgbm_cal_diag, lgbm_cal_tbl = calibration_diagnostics(yva, pl, cfg.get("calibration_bins", 10))
             metrics["lgbm_candidate"] = binary_metrics(yva, pl)
-            metrics["lgbm_candidate"]["calibration"] = \
-                calibration_diagnostics(yva, pl, cfg.get("calibration_bins", 10))[0]
+            metrics["lgbm_candidate"]["calibration"] = lgbm_cal_diag
+            metrics["calibration_curves"]["lgbm_candidate"] = (
+                lgbm_cal_tbl.to_dict("records") if not lgbm_cal_tbl.empty else []
+            )
+            metrics["threshold_metrics"]["lgbm_at_threshold"] = threshold_metrics(yva, pl, op_threshold)
         except Exception as exc:  # never let an optional candidate break the run
             metrics["lgbm_candidate"] = {"note": f"LightGBM candidate skipped: {type(exc).__name__}"}
     else:
@@ -422,5 +434,13 @@ def train_all(fit: pd.DataFrame, valid: pd.DataFrame, features: list[str], seed:
         if target in valid and target.replace("_flag", "_prob") in predictions:
             metrics[f"monthly_{target}"] = monthly_validation_metrics(
                 valid, predictions, target).to_dict("records")
+
+    # Cross-horizon monotonicity audit (P(6m delinq) should typically >= P(3m delinq)).
+    if {"next_3m_delinquency_prob", "next_6m_delinquency_prob"}.issubset(predictions.columns):
+        pair = predictions[["next_3m_delinquency_prob", "next_6m_delinquency_prob"]].dropna()
+        if len(pair):
+            metrics["horizon_coherence_6m_ge_3m"] = round(
+                float((pair["next_6m_delinquency_prob"] + 1e-4 >= pair["next_3m_delinquency_prob"]).mean()), 4
+            )
 
     return models, metrics, predictions

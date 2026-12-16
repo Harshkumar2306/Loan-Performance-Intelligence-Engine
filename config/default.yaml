@@ -54,10 +54,10 @@ tracking:
   entity: null
   name: null
 llm:
-  # 'auto' = use the LLM when OPENAI_API_KEY + base_url are available; grounded template otherwise.
+  # 'auto' = use the LLM when OPENAI_API_KEY (or GROQ_API_KEY) + base_url are available; grounded template otherwise.
   # 'template' = fully offline grounded note. 'openai_compatible' = always attempt the call.
   provider: auto
   base_url: "https://api.groq.com/openai/v1"
   api_key_env: OPENAI_API_KEY
-  model: qwen/qwen3.8-27b
+  model: llama-3.3-70b-versatile
   temperature: 0.2

@@ -71,6 +71,28 @@ ENGINEERED_FEATURES = [
     "vintage_year",
 ]
 
+# Additional strictly historical rolling & interaction features added without
+# altering the base ENGINEERED_FEATURES contract.
+ADDITIONAL_ENGINEERED_FEATURES = [
+    "dpd_rolling_3m_max",
+    "dpd_rolling_6m_mean",
+    "delinquent_months_count",
+    "balance_paydown_3m",
+    "ltv_x_dpd",
+]
+
+COLUMN_ALIASES = {
+    "unpaid_principal_balance": "current_balance",
+    "curr_balance": "current_balance",
+    "upb": "current_balance",
+    "orig_balance": "original_balance",
+    "orig_upb": "original_balance",
+    "fico": "credit_score",
+    "borrower_credit_score": "credit_score",
+    "dpd": "days_past_due",
+    "note_rate": "interest_rate",
+}
+
 FEATURE_DOC = {
     "credit_score_numeric": "Credit-score band parsed to its documented midpoint (ordinal fallback when the raw score is absent).",
     "ltv_numeric": "Loan-to-value band parsed to its documented midpoint.",
@@ -81,6 +103,11 @@ FEATURE_DOC = {
     "ever_dpd": "Whether the loan has ever been past due up to and including the current row (strictly historical).",
     "paydown_rate": "(previous balance - current balance) / previous balance, 0 for the first observation.",
     "vintage_year": "Calendar year of origination, as a categorical cohort label.",
+    "dpd_rolling_3m_max": "Trailing 3-month maximum days_past_due for the same loan (strictly <= t).",
+    "dpd_rolling_6m_mean": "Trailing 6-month average days_past_due for the same loan (strictly <= t).",
+    "delinquent_months_count": "Cumulative historical count of months with days_past_due > 0 up to row t.",
+    "balance_paydown_3m": "3-month trailing principal paydown rate for the same loan, clipped to [-1, 1].",
+    "ltv_x_dpd": "Contemporaneous risk interaction: (ltv_numeric / 100) * log1p(max(days_past_due, 0)).",
 }
 
 
@@ -123,9 +150,12 @@ def validate_schema(frame: pd.DataFrame, name: str, required: tuple = REQUIRED_P
 
 
 def normalise(frame: pd.DataFrame) -> pd.DataFrame:
-    """Standardise column names, timestamps and string columns."""
+    """Standardise column names, aliases, timestamps and string columns."""
     df = frame.copy()
     df.columns = [str(c).strip().lower().replace(" ", "_").replace("-", "_") for c in df.columns]
+    renames = {src: dst for src, dst in COLUMN_ALIASES.items() if src in df.columns and dst not in df.columns}
+    if renames:
+        df = df.rename(columns=renames)
     for col in ("reporting_month", "origination_month", "last_updated_at"):
         if col in df:
             df[col] = pd.to_datetime(df[col], errors="coerce")
@@ -252,19 +282,36 @@ def engineer_features(df: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     out["term_ratio"] = (term / denom).clip(0, 1)
 
     dpd = pd.to_numeric(out.get("days_past_due", pd.Series(0, index=out.index)), errors="coerce").fillna(0)
+    dpd_nonneg = dpd.clip(lower=0)
     group = out.groupby("loan_id", sort=False) if "loan_id" in out else None
     if group is not None:
         prev_dpd = pd.to_numeric(group["days_past_due"].shift(1), errors="coerce")
         prev_bal = pd.to_numeric(group["current_balance"].shift(1), errors="coerce")
+        prev3_bal = pd.to_numeric(group["current_balance"].shift(3), errors="coerce")
         # First observation of a loan has no history: velocity is 0, not dpd - 0.
         velocity = (dpd - prev_dpd).clip(-500, 500)
         out["dpd_velocity"] = velocity.mask(prev_dpd.isna(), 0.0).fillna(0)
         out["ever_dpd"] = group["days_past_due"].transform(lambda s: pd.to_numeric(s, errors="coerce").fillna(0).gt(0).cummax()).astype(int)
         out["paydown_rate"] = ((prev_bal - current) / prev_bal.replace(0, np.nan)).clip(-1, 1).fillna(0)
+        out["dpd_rolling_3m_max"] = dpd_nonneg.groupby(out["loan_id"], sort=False).transform(
+            lambda s: s.rolling(3, min_periods=1).max()
+        ).astype(float)
+        out["dpd_rolling_6m_mean"] = dpd_nonneg.groupby(out["loan_id"], sort=False).transform(
+            lambda s: s.rolling(6, min_periods=1).mean()
+        ).round(3)
+        out["delinquent_months_count"] = dpd.gt(0).groupby(out["loan_id"], sort=False).cumsum().astype(int)
+        out["balance_paydown_3m"] = ((prev3_bal - current) / prev3_bal.replace(0, np.nan)).clip(-1, 1).fillna(out["paydown_rate"])
     else:
         out["dpd_velocity"] = 0.0
         out["ever_dpd"] = (dpd > 0).astype(int)
         out["paydown_rate"] = 0.0
+        out["dpd_rolling_3m_max"] = dpd_nonneg.astype(float)
+        out["dpd_rolling_6m_mean"] = dpd_nonneg.astype(float)
+        out["delinquent_months_count"] = (dpd > 0).astype(int)
+        out["balance_paydown_3m"] = 0.0
+
+    ltv_safe = pd.to_numeric(out["ltv_numeric"], errors="coerce").fillna(70.0).clip(0, 200)
+    out["ltv_x_dpd"] = ((ltv_safe / 100.0) * np.log1p(dpd_nonneg)).round(4)
 
     if "origination_month" in out.columns:
         out["vintage_year"] = pd.to_datetime(out["origination_month"], errors="coerce").dt.year.astype("string")
@@ -300,6 +347,7 @@ def feature_columns(df: pd.DataFrame) -> list[str]:
     """
     present = [c for c in CORE_FEATURES if c in df.columns]
     present += [c for c in ENGINEERED_FEATURES if c in df.columns]
+    present += [c for c in ADDITIONAL_ENGINEERED_FEATURES if c in df.columns]
     # `credit_score_numeric` subsumes the raw column (numeric preferred, band-midpoint fallback),
     # so never feed both to the model.
     if "credit_score" in present and "credit_score_numeric" in present:

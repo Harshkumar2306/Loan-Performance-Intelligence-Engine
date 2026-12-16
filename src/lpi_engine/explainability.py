@@ -60,12 +60,14 @@ def _transform_and_map(model, X: pd.DataFrame):
         return X, list(X.columns), {c: c for c in X.columns}
     X_trans = prep.transform(X)
     names = list(prep.get_feature_names_out())
+    raw_candidates = sorted([str(c) for c in X.columns], key=len, reverse=True)
     mapping = {}
     for name in names:
         if name.startswith("num__"):
             raw = name[5:]
         elif name.startswith("cat__"):
-            raw = name[5:].rsplit("_", 1)[0]
+            rest = name[5:]
+            raw = next((c for c in raw_candidates if rest == c or rest.startswith(c + "_")), rest.rsplit("_", 1)[0])
         else:
             raw = name
         mapping[name] = raw
@@ -86,16 +88,26 @@ def local_explanations(models: dict, sample: pd.DataFrame, features: list[str],
     """Per-record, per-target feature attributions for a reviewer sample.
 
     Method column is explicit: `shap_tree` (model-derived TreeSHAP on the calibrated base
-    estimator, aggregated back to raw features) or `deviation_rank` (robust z-score x global
-    importance — an honest heuristic fallback).
+    estimator, aggregated back to raw features) or `model_perturbation` (model-derived
+    single-feature perturbation against sample baseline when TreeSHAP is unavailable).
     """
     rows = []
     subset = sample.head(n_rows).reset_index(drop=True)
+    if subset.empty:
+        return pd.DataFrame(columns=["target", "row", "loan_id", "feature", "value", "top_3", "method", "direction"])
+
+    # Compute baseline values once for the perturbation fallback
+    medians = {
+        f: (subset[f].median() if pd.api.types.is_numeric_dtype(subset[f])
+            else (subset[f].mode().iloc[0] if not subset[f].dropna().empty else None))
+        for f in features
+    }
+
     for target, model in models.items():
         if target in ("next_state", "exception_type"):
             continue
         X = subset[features]
-        method = "deviation_rank"
+        method = "model_perturbation"
         shap_values = None
         names, mapping = [], {}
         if HAS_SHAP:
@@ -103,7 +115,7 @@ def local_explanations(models: dict, sample: pd.DataFrame, features: list[str],
                 est, _ = _extract_base_estimator(model)
                 X_trans, names, mapping = _transform_and_map(model, X)
                 explainer = shap.TreeExplainer(est, feature_perturbation="tree_path_dependent")
-                sample_X = X_trans.iloc[:min(background, len(X_trans))]
+                sample_X = X_trans.iloc[:min(max(background, n_rows), len(X_trans))]
                 shap_values = explainer.shap_values(sample_X)
                 if isinstance(shap_values, list):
                     shap_values = shap_values[1]
@@ -113,37 +125,43 @@ def local_explanations(models: dict, sample: pd.DataFrame, features: list[str],
         if shap_values is not None:
             for j in range(min(len(shap_values), len(subset))):
                 agg = _aggregate_shap(shap_values[j], names, mapping)
-                order = sorted(agg, key=lambda f: -abs(agg[f]))[:3]
+                order = sorted(agg, key=lambda f: -abs(agg[f]))[:5]
+                top3 = ", ".join(order[:3])
                 for k in order:
                     rows.append({
                         "target": target, "row": j, "loan_id": subset.iloc[j].get("loan_id"),
                         "feature": k,
                         "value": round(agg[k], 5),
-                        "top_3": ", ".join(order),
+                        "top_3": top3,
                         "method": method,
                         "direction": "increases_risk" if agg[k] > 0 else "decreases_risk",
                     })
             continue
-        # Deviation-based fallback: |robust z| of the record scaled by the feature's global
-        # permutation importance rank. Direction is unavailable; labelled accordingly.
-        imp = global_importance({target: model}, subset, features, limit=min(len(subset), 500))
-        weight = {}
-        ranked = imp.sort_values("permutation_importance", ascending=False)["feature"].tolist()
-        for i, f in enumerate(ranked):
-            weight[f] = max(1.0 - i / len(ranked), 0.05)
+
+        # Model-derived local perturbation fallback (directional & faithful to the model)
+        base_probs = model.predict_proba(X)[:, 1]
+        deltas = np.zeros((len(subset), len(features)), dtype=float)
+        for fi, f in enumerate(features):
+            if medians.get(f) is None:
+                continue
+            X_pert = X.copy()
+            X_pert[f] = medians[f]
+            pert_probs = model.predict_proba(X_pert)[:, 1]
+            deltas[:, fi] = base_probs - pert_probs
         for j in range(len(subset)):
             row = subset.iloc[j]
-            zs = {}
-            for f in features:
-                if pd.api.types.is_numeric_dtype(X[f]):
-                    med = X[f].median()
-                    mad = (X[f] - med).abs().median()
-                    if mad and mad > 0:
-                        zs[f] = abs((float(row[f]) - med) / (1.4826 * mad))
-            top = sorted(zs, key=lambda f: -zs[f] * weight.get(f, 0.05))[:3]
-            rows.append({"target": target, "row": j, "loan_id": row.get("loan_id"),
-                         "feature": top[0] if top else None, "value": round(zs.get(top[0], 0), 3) if top else None,
-                         "top_3": ", ".join(top), "method": method, "direction": "unknown"})
+            contrib = {features[fi]: float(deltas[j, fi]) for fi in range(len(features))}
+            order = sorted(contrib, key=lambda f: -abs(contrib[f]))[:5]
+            top3 = ", ".join(order[:3])
+            for k in order:
+                rows.append({
+                    "target": target, "row": j, "loan_id": row.get("loan_id"),
+                    "feature": k,
+                    "value": round(contrib[k], 5),
+                    "top_3": top3,
+                    "method": method,
+                    "direction": "increases_risk" if contrib[k] >= 0 else "decreases_risk",
+                })
     return pd.DataFrame(rows)
 
 
@@ -254,48 +272,61 @@ def counterfactual_explanations(records: pd.DataFrame, model, features: list[str
     """What-if analysis for reviewer-prioritised records (brief: "Counterfactual explanations").
 
     For each intervention (documented in DEFAULT_COUNTERFACTUALS) the feature is moved to a
-    safer value, the model is re-scored, and the probability delta is reported. Relative
-    interventions (credit +40, LTV −10, rate −1) are anchored to the record's own value.
-    Also reports the combined "all interventions" cure.
+    safer value, the model is re-scored in a single vectorized batch, and the probability delta
+    is reported. Picks `best_counterfactual` as the single intervention yielding the largest
+    risk reduction (`min(p1 - p0)`). Also reports the combined "all interventions" cure.
     """
-    prob_col = target.replace("_flag", "_prob")
-    subset = records.head(n).copy()
+    subset = records.head(n).reset_index(drop=True)
     if subset.empty:
         return pd.DataFrame()
+
+    base_X = subset[features].copy()
+    p0_arr = model.predict_proba(base_X)[:, 1]
+    all_cured_X = base_X.copy()
+    intervention_probs: dict[str, np.ndarray] = {}
+
+    for col, value, label in DEFAULT_COUNTERFACTUALS:
+        if col not in base_X.columns:
+            continue
+        x1 = base_X.copy()
+        if value is None:
+            delta_amount = {"credit_score_numeric": 40.0, "ltv_numeric": -10.0,
+                            "interest_rate": -1.0}.get(col, 0.0)
+            new_vals = pd.to_numeric(x1[col], errors="coerce") + delta_amount
+        else:
+            new_vals = pd.Series(value, index=x1.index)
+        valid_mask = pd.to_numeric(base_X[col], errors="coerce").notna()
+        x1.loc[valid_mask, col] = new_vals.loc[valid_mask]
+        all_cured_X.loc[valid_mask, col] = new_vals.loc[valid_mask]
+        intervention_probs[col] = model.predict_proba(x1)[:, 1]
+
+    p_cured_arr = model.predict_proba(all_cured_X)[:, 1]
     rows = []
-    for _, record in subset.iterrows():
-        x0 = pd.DataFrame([record[features].to_dict()])
-        p0 = float(model.predict_proba(x0)[0, 1])
-        entry = {"target": target, "loan_id": record.get("loan_id"),
-                 "baseline_probability": round(p0, 4), "best_counterfactual": "",
-                 "best_delta": 0.0, "all_cured_probability": None}
-        cured = x0.copy()
-        best_delta = -np.inf
-        for col, value, label in DEFAULT_COUNTERFACTUALS:
-            if col not in x0.columns:
+    for i, record in subset.iterrows():
+        p0 = float(p0_arr[i])
+        entry = {
+            "target": target,
+            "loan_id": record.get("loan_id"),
+            "baseline_probability": round(p0, 4),
+            "best_counterfactual": "no intervention delta",
+            "best_delta": 0.0,
+            "best_cured_probability": round(p0, 4),
+            "all_cured_probability": round(float(p_cured_arr[i]), 4),
+            "all_cured_delta": round(float(p_cured_arr[i] - p0), 4),
+        }
+        best_delta = np.inf
+        for col, _, label in DEFAULT_COUNTERFACTUALS:
+            if col not in intervention_probs or pd.isna(record.get(col)):
                 continue
-            base_val = x0[col].iloc[0]
-            if pd.isna(base_val):
-                continue
-            if value is None:
-                delta_amount = {"credit_score_numeric": 40.0, "ltv_numeric": -10.0,
-                                 "interest_rate": -1.0}.get(col, 0.0)
-                new_val = base_val + delta_amount
-            else:
-                new_val = value
-            x1 = x0.copy()
-            x1[col] = new_val
-            p1 = float(model.predict_proba(x1)[0, 1])
+            p1 = float(intervention_probs[col][i])
+            delta = p1 - p0
             entry[f"{col}_prob"] = round(p1, 4)
-            entry[f"{col}_delta"] = round(p1 - p0, 4)
-            if p1 - p0 > best_delta:
-                best_delta = p1 - p0
+            entry[f"{col}_delta"] = round(delta, 4)
+            if delta < best_delta:
+                best_delta = delta
                 entry["best_counterfactual"] = label
-                entry["best_delta"] = round(p1 - p0, 4)
-            cured[col] = new_val
-        p_cured = float(model.predict_proba(cured)[0, 1])
-        entry["all_cured_probability"] = round(p_cured, 4)
-        entry["all_cured_delta"] = round(p_cured - p0, 4)
+                entry["best_delta"] = round(delta, 4)
+                entry["best_cured_probability"] = round(p1, 4)
         rows.append(entry)
     return pd.DataFrame(rows)
 

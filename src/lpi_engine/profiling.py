@@ -136,7 +136,8 @@ def cramers_v(frame: pd.DataFrame, cat_columns: list[str], sample: int = 20000, 
             continue
         chi2, p, dof, _ = stats.chi2_contingency(table.values)
         n = table.values.sum()
-        v = float(np.sqrt(chi2 / (n * min(table.shape[0], table.shape[1]) - 1)))
+        denom = n * max(min(table.shape[0], table.shape[1]) - 1, 1)
+        v = float(np.sqrt(chi2 / denom)) if denom > 0 else 0.0
         rows.append({"pair": f"{a}__{b}", "cramers_v": round(v, 4), "chi2_p": round(float(p), 6)})
     return sorted(rows, key=lambda r: -r["cramers_v"])[:max_pairs]
 
@@ -241,6 +242,44 @@ def score_test_frame(test: pd.DataFrame, updates: pd.DataFrame | None = None) ->
     outlier_flags, _ = robust_outliers(test, numeric_cols)
     conflict_flags = source_conflicts(test, updates)
     return quality_scores(test, outlier_flags, conflict_flags)
+
+
+def summarize_quality(frame: pd.DataFrame, quality: pd.DataFrame, max_samples: int = 12) -> dict:
+    """Summarize rule breaches, quality score stats, and worst sample rows for reporting & UI."""
+    rule_counts = {name: int(quality[name].sum()) for name in RULES if name in quality.columns}
+    conflict_cols = [c for c in ("balance_source_conflict", "status_source_conflict", "stale_record") if c in quality.columns]
+    conflict_counts = {c: int(quality[c].sum()) for c in conflict_cols}
+    outlier_cols = [c for c in quality.columns if c.startswith("outlier_")]
+    outlier_counts = {c.replace("outlier_", ""): int(quality[c].sum()) for c in outlier_cols if int(quality[c].sum()) > 0}
+    worst_idx = quality.sort_values(["n_breaches", "data_quality_score"], ascending=[False, True]).head(max_samples).index
+    sample_issues = []
+    for idx in worst_idx:
+        if int(quality.loc[idx, "n_breaches"]) == 0:
+            continue
+        row = frame.loc[idx] if idx in frame.index else pd.Series(dtype=object)
+        fired = [name for name in RULES if name in quality.columns and bool(quality.loc[idx, name])]
+        fired += [c for c in conflict_cols if bool(quality.loc[idx, c])]
+        sample_issues.append({
+            "loan_id": str(row.get("loan_id", "—")),
+            "reporting_month": str(row.get("reporting_month", "—"))[:10],
+            "current_balance": None if pd.isna(row.get("current_balance")) else round(float(row.get("current_balance")), 2),
+            "current_status": str(row.get("current_status", "—")),
+            "days_past_due": None if pd.isna(row.get("days_past_due")) else int(float(row.get("days_past_due"))),
+            "quality_score": float(quality.loc[idx, "data_quality_score"]),
+            "n_breaches": int(quality.loc[idx, "n_breaches"]),
+            "issues": fired[:4],
+        })
+    return {
+        "rows": int(len(frame)),
+        "mean_quality_score": round(float(quality["data_quality_score"].mean()), 2) if len(quality) else 0.0,
+        "share_below_60": round(float((quality["data_quality_score"] < 60).mean()), 4) if len(quality) else 0.0,
+        "total_breach_flags": int(quality["n_breaches"].sum()) if len(quality) else 0,
+        "rule_breaches": rule_counts,
+        "rule_descriptions": {name: desc for name, (_, desc) in RULES.items()},
+        "source_conflicts": conflict_counts,
+        "outlier_counts": outlier_counts,
+        "sample_issues": sample_issues,
+    }
 
 
 def batch_kpi(train: pd.DataFrame, quality: pd.DataFrame) -> pd.DataFrame:

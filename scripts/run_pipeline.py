@@ -23,6 +23,12 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from lpi_engine.data import (
+    ADDITIONAL_ENGINEERED_FEATURES,
+    CORE_FEATURES,
+    ENGINEERED_FEATURES,
+    IDENTIFIERS,
+    POST_EVENT_COLUMNS,
+    TARGETS,
     assert_no_leakage,
     engineer_panel,
     feature_columns,
@@ -32,7 +38,7 @@ from lpi_engine.data import (
     time_split,
     validate_schema,
 )
-from lpi_engine.profiling import profile, score_test_frame
+from lpi_engine.profiling import profile, score_test_frame, summarize_quality
 from lpi_engine.modeling import (
     BINARY_TARGETS,
     calibration_by_segment,
@@ -46,12 +52,20 @@ from lpi_engine.intelligence import (
     scenario_cache,
     scenario_drivers,
     scenario_monte_carlo,
+    scenario_portfolio_summary,
     scenario_table,
     stress_sensitivity_by_cluster,
     transition_curves,
     transition_model,
 )
-from lpi_engine.copilot import demonstrate_governance, log_audit, parse_rules
+from lpi_engine.copilot import (
+    KnowledgeIndex,
+    demonstrate_governance,
+    generate_portfolio_brief,
+    grounded_note,
+    log_audit,
+    parse_rules,
+)
 from lpi_engine.dashboard import render as render_dashboard
 from lpi_engine.explainability import (
     counterfactual_explanations,
@@ -417,7 +431,8 @@ def _markdown_model_card(metrics: dict, features: list[str], split: dict, report
     return "\n".join(lines)
 
 
-def main(config_path: str, data_dir: str | None = None, output_dir: str | None = None, open_browser: bool = True):
+def main(config_path: str, data_dir: str | None = None, output_dir: str | None = None,
+         open_browser: bool = True, serve: bool = False, port: int = 8050):
     cfg = yaml.safe_load(Path(config_path).read_text())
     if data_dir:
         cfg["paths"]["data_dir"] = data_dir
@@ -511,9 +526,12 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
     global_df = global_importance(models, valid, features)
     global_df.to_csv(out / "explainability.csv", index=False)
     queue_preview = None  # filled below
-    local_df = local_explanations(models, valid.sample(min(len(valid), 200), random_state=seed),
-                                  features, n_rows=cfg["explainability"]["local_rows"],
-                                  background=cfg["explainability"]["shap_background"])
+    local_valid_df = local_explanations(models, valid.sample(min(len(valid), 200), random_state=seed),
+                                        features, n_rows=cfg["explainability"]["local_rows"],
+                                        background=cfg["explainability"]["shap_background"])
+    if not local_valid_df.empty:
+        local_valid_df["split"] = "validation"
+    local_df = local_valid_df
     local_df.to_csv(out / "local_explanations.csv", index=False)
 
     valid = valid.join(quality[["data_quality_score"]])
@@ -594,12 +612,30 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
     queue = scored.sort_values("anomaly_score", ascending=False).head(cfg["review"]["anomaly_queue_size"])
     queue.to_csv(out / "review_queue.csv", index=False)
 
-    # Counterfactual explanations for the highest-risk records (brief: "Counterfactual explanations").
+    # Local SHAP / perturbation explanations for top queue loans so Step 7 explains flagged loans too.
+    if not queue.empty:
+        queue_dedup = queue.drop_duplicates("loan_id") if "loan_id" in queue else queue
+        local_q_df = local_explanations(
+            models,
+            queue_dedup.head(cfg["explainability"]["local_rows"]),
+            features,
+            n_rows=cfg["explainability"]["local_rows"],
+            background=cfg["explainability"]["shap_background"],
+        )
+        if not local_q_df.empty:
+            local_q_df["split"] = "queue"
+            local_df = pd.concat([local_q_df, local_valid_df], ignore_index=True)
+            local_df.to_csv(out / "local_explanations.csv", index=False)
+
+    # Counterfactual explanations for both highest-risk accounts and top queue accounts.
     if "next_12m_default_flag" in models:
-        cf_input = scored.sort_values("next_12m_default_prob", ascending=False).head(
-            cfg["explainability"].get("counterfactual_rows", 20) * 3)
+        top_risk = scored.sort_values("next_12m_default_prob", ascending=False).head(
+            cfg["explainability"].get("counterfactual_rows", 20) * 2)
+        cf_pool = pd.concat([queue.head(15), top_risk], ignore_index=True)
+        if "loan_id" in cf_pool:
+            cf_pool = cf_pool.drop_duplicates("loan_id")
         cf_rows = counterfactual_explanations(
-            cf_input, models["next_12m_default_flag"], features, "next_12m_default_flag",
+            cf_pool, models["next_12m_default_flag"], features, "next_12m_default_flag",
             n=cfg["explainability"].get("counterfactual_rows", 20))
         cf_rows.to_csv(out / "counterfactuals.csv", index=False)
 
@@ -651,13 +687,92 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
     audit_path = out / "llm_audit_log.jsonl"
     audit_path.write_text("")  # fresh audit trail per run
     note = ""  # stays empty when no review queue exists, so the dashboard never references an undefined name
+    queue_notes_payload = []
+
+    scenario_summary_rows = scenario_portfolio_summary(
+        scenario_cache_map, test, models, features, pack.get("scenarios")
+    )
+    quality_summary_all = summarize_quality(test, test_quality_frame, max_samples=12)
+    top_breaches_list = [
+        {"rule": rname, "count": int(quality_summary_all["rule_breaches"].get(rname, 0) + report["rule_breaches"].get(rname, 0))}
+        for rname in quality_summary_all["rule_breaches"]
+    ]
+    top_breaches_list.sort(key=lambda x: -x["count"])
+    portfolio_ctx = {
+        "train_rows": report["rows"],
+        "test_rows": len(test),
+        "split_cutoff": split["cutoff"],
+        "top_rule_breaches": [b for b in top_breaches_list if b["count"] > 0][:6],
+        "scenario_summary": scenario_summary_rows,
+        "queue_size": len(queue),
+    }
+
     if len(queue):
         record = queue.iloc[0]
-        note, audit_entries = demonstrate_governance(record, dictionary, rules, cfg.get("llm"))
+        rec_lid = str(record.get("loan_id", ""))
+        rec_loc = (
+            local_df[(local_df.loan_id.astype(str) == rec_lid)].head(5).to_dict("records")
+            if "local_df" in locals() and not local_df.empty else []
+        )
+        rec_cf = (
+            cf_rows[cf_rows.loan_id.astype(str) == rec_lid].iloc[0].to_dict()
+            if "cf_rows" in locals() and not cf_rows.empty and (cf_rows.loan_id.astype(str) == rec_lid).any()
+            else {}
+        )
+        note, audit_entries = demonstrate_governance(
+            record, dictionary, rules, cfg.get("llm"),
+            extra_context={"local_drivers": rec_loc, "counterfactual": rec_cf},
+        )
         (out / "reviewer_note.md").write_text(note + "\n")
         for entry in audit_entries:
             log_audit(entry, audit_path)
         queue_preview = record[["loan_id", "anomaly_score", "anomaly_reason"]].to_dict()
+
+        # Precompute multi-loan grounded reviewer notes for the interactive UI selector
+        seen_q: set[str] = set()
+        for _, qrow in queue.iterrows():
+            qlid = str(qrow.get("loan_id", ""))
+            if qlid in seen_q:
+                continue
+            seen_q.add(qlid)
+            if len(seen_q) == 1:
+                g0 = audit_entries[0].get("grounding", {})
+                queue_notes_payload.append({
+                    "loan_id": qlid,
+                    "action": str(qrow.get("recommended_action", "")),
+                    "note": note,
+                    "evidence": g0.get("evidence", {}),
+                    "matched_rules": g0.get("matched_rules", []),
+                    "dictionary_citations": g0.get("dictionary_citations", {}),
+                })
+            else:
+                q_loc = (
+                    local_df[local_df.loan_id.astype(str) == qlid].head(4).to_dict("records")
+                    if "local_df" in locals() and not local_df.empty else []
+                )
+                q_cf = (
+                    cf_rows[cf_rows.loan_id.astype(str) == qlid].iloc[0].to_dict()
+                    if "cf_rows" in locals() and not cf_rows.empty and (cf_rows.loan_id.astype(str) == qlid).any()
+                    else {}
+                )
+                q_note, q_aud = grounded_note(
+                    qrow, dictionary, rules, cfg={"provider": "template"},
+                    extra_context={"local_drivers": q_loc, "counterfactual": q_cf},
+                )
+                qg = q_aud.get("grounding", {})
+                queue_notes_payload.append({
+                    "loan_id": qlid,
+                    "action": str(qrow.get("recommended_action", "")),
+                    "note": q_note,
+                    "evidence": qg.get("evidence", {}),
+                    "matched_rules": qg.get("matched_rules", []),
+                    "dictionary_citations": qg.get("dictionary_citations", {}),
+                })
+            if len(queue_notes_payload) >= 12:
+                break
+
+    portfolio_brief, brief_audit = generate_portfolio_brief(portfolio_ctx, dictionary, rules, cfg.get("llm"))
+    log_audit(brief_audit, audit_path)
 
     (out / "model_card.md").write_text(_markdown_model_card(metrics, features, split, report, segment_cal_df))
 
@@ -671,16 +786,19 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
             "breaches_per_1k_rows": row["breaches_per_1k_rows"],
         })
     metric_rows = [["Target", "Model", "ROC-AUC", "PR-AUC", "Brier", "ECE"]]
+    cal_curves_payload = {}
     for target, entry in metrics.items():
         if not isinstance(entry, dict):
             continue
+        if "calibration_curves" in entry:
+            cal_curves_payload[target] = entry["calibration_curves"]
         if "calibrated_hgb" in entry:
             m = entry["calibrated_hgb"]
             metric_rows.append([target, "calibrated HGB", m.get("roc_auc"), m.get("pr_auc"),
                                 m.get("brier"), entry.get("calibration", {}).get("ece")])
             b = entry["baseline_rf"]
             metric_rows.append([target, "baseline RF", b.get("roc_auc"), b.get("pr_auc"),
-                                b.get("brier"), "—"])
+                                b.get("brier"), entry.get("baseline_calibration", {}).get("ece", "—")])
             lgbm_entry = entry.get("lgbm_candidate", {})
             if isinstance(lgbm_entry, dict) and "roc_auc" in lgbm_entry:
                 metric_rows.append([target, "LightGBM", lgbm_entry.get("roc_auc"), lgbm_entry.get("pr_auc"),
@@ -694,31 +812,83 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
     drift_rows += [[c, v] for c, v in sorted(report["train_test_categorical_psi"].items(), key=lambda kv: -kv[1])
                    if v > 0.01][:5]
     queue_cols = [c for c in ("loan_id", "anomaly_score", "anomaly_reason", "next_12m_default_prob",
-                              "data_quality_score", "recommended_action") if c in queue.columns]
+                              "next_3m_delinquency_prob", "data_quality_score", "recommended_action") if c in queue.columns]
     queue_rows = [queue_cols] + [[_fmt_cell(queue.iloc[i][c]) for c in queue_cols]
-                                 for i in range(min(15, len(queue)))]
+                                 for i in range(min(30, len(queue)))]
     audit_rows = []
     for line in audit_path.read_text().splitlines():
         if line.strip():
             audit_rows.append(json.loads(line))
     top_imp = []
     if "global_df" in locals() and not global_df.empty:
-        for t in ("next_12m_default_flag", "exception_required"):
-            sub = global_df[global_df["target"] == t].sort_values("permutation_importance", ascending=False).head(4)
-            for _, r in sub.iterrows():
-                top_imp.append({"target": t.replace("_flag", ""), "feature": str(r["feature"]), "importance": round(float(r["permutation_importance"]), 4)})
+        for t, grp in global_df.groupby("target"):
+            for _, r in grp.sort_values("permutation_importance", ascending=False).head(8).iterrows():
+                top_imp.append({"target": str(t), "feature": str(r["feature"]),
+                                "importance": round(float(r["permutation_importance"]), 4)})
 
     top_cf = []
     if "cf_rows" in locals() and not cf_rows.empty:
-        for _, r in cf_rows.head(5).iterrows():
+        for _, r in cf_rows.head(20).iterrows():
             top_cf.append({
                 "loan_id": str(r["loan_id"]),
                 "baseline_prob": round(float(r["baseline_probability"]), 4),
                 "best_counterfactual": str(r["best_counterfactual"]),
+                "best_delta": round(float(r.get("best_delta", 0.0) or 0.0), 4),
+                "best_cured_prob": round(float(r.get("best_cured_probability", r["baseline_probability"])), 4),
                 "all_cured_prob": round(float(r["all_cured_probability"]), 4),
                 "all_cured_delta": round(float(r["all_cured_delta"]), 4),
             })
 
+    # Sample records & schema composition for Step 1 Data Overview
+    preview_cols = [c for c in ("loan_id", "reporting_month", "current_balance", "current_status",
+                                "days_past_due", "credit_score_band", "ltv_band", "interest_rate",
+                                "document_status") if c in train.columns]
+    sample_records = []
+    if preview_cols and not train.empty:
+        for _, r in train[preview_cols].head(10).iterrows():
+            sample_records.append({c: (str(r[c])[:10] if "month" in c else _fmt_cell(r[c])) for c in preview_cols})
+    data_overview_payload = {
+        "train_rows": f"{len(train):,}",
+        "test_rows": f"{len(test):,}",
+        "train_range": (f"{str(train['reporting_month'].min())[:7]} to {str(train['reporting_month'].max())[:7]}"
+                        if "reporting_month" in train else "panel train"),
+        "test_range": (f"{str(test['reporting_month'].min())[:7]} to {str(test['reporting_month'].max())[:7]}"
+                       if "reporting_month" in test else "panel test"),
+        "leakage_excluded": excluded,
+        "schema_groups": {
+            "Identifiers & Anchors": [c for c in sorted(IDENTIFIERS) if c in train.columns],
+            "Contemporaneous Raw Features": [c for c in CORE_FEATURES if c in train.columns],
+            "Engineered Zero-Leakage Features": [c for c in (ENGINEERED_FEATURES + ADDITIONAL_ENGINEERED_FEATURES) if c in train.columns],
+            "Excluded Leakage Targets": [c for c in (TARGETS + sorted(POST_EVENT_COLUMNS)) if c in train.columns],
+        },
+        "sample_records": sample_records,
+    }
+
+    # Combine rule counts from train + test so Step 2 surfaces full data-quality health
+    combined_rules = {
+        r: int(report["rule_breaches"].get(r, 0) + quality_summary_all["rule_breaches"].get(r, 0))
+        for r in quality_summary_all["rule_breaches"]
+    }
+    quality_summary_payload = dict(quality_summary_all)
+    quality_summary_payload["rule_breaches"] = combined_rules
+    quality_summary_payload["total_breach_flags"] = int(sum(combined_rules.values()))
+
+    # Scored loan profiles for Step 3 Prediction Inspector
+    profile_pool = pd.concat([queue.head(20), scored.sort_values("next_12m_default_prob", ascending=False).head(15)]
+                             if "next_12m_default_prob" in scored else [queue.head(20)], ignore_index=True)
+    if "loan_id" in profile_pool:
+        profile_pool = profile_pool.drop_duplicates("loan_id")
+    prof_cols = [c for c in ("loan_id", "current_status", "days_past_due", "current_balance",
+                             "next_3m_delinquency_prob", "next_6m_delinquency_prob",
+                             "next_12m_default_prob", "next_12m_prepayment_prob",
+                             "exception_required_prob", "next_state", "confidence", "anomaly_score")
+                 if c in profile_pool.columns]
+    loan_profiles_payload = [
+        {c: _fmt_cell(profile_pool.iloc[i][c]) for c in prof_cols}
+        for i in range(min(30, len(profile_pool)))
+    ]
+
+    rag_index = KnowledgeIndex(dictionary, rules)
     payload = {
         "meta": {"cutoff": split["cutoff"], "n_features": len(features), "seed": seed,
                  "generated_utc": datetime.now(timezone.utc).isoformat()},
@@ -729,17 +899,34 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
             "quality_low": {"label": "Rows < 60 quality", "value": f"{report['share_rows_below_60_quality']:.1%}"},
             "queue": {"label": "Review queue", "value": str(len(queue))},
         },
+        "data_overview": data_overview_payload,
+        "quality_summary": quality_summary_payload,
         "metrics": metric_rows,
+        "calibration_curves": cal_curves_payload,
+        "evaluation_audit": metrics.get("evaluation_audit", []),
+        "transition_matrix": matrix.to_dict("records") if not matrix.empty else [],
         "km_curves": km.head(cfg["survival"]["horizon"]).to_dict("records"),
         "batch_quality": batch_payload,
         "scenarios_mc": mc_df.to_dict("records"),
+        "scenario_summary": scenario_summary_rows,
+        "scenario_segments": scenario_df.round(5).to_dict("records") if not scenario_df.empty else [],
+        "scenario_drivers": drivers_df.to_dict("records") if not drivers_df.empty else [],
+        "stress_clusters": cluster_df.to_dict("records") if not cluster_df.empty else [],
         "drift": drift_rows,
         "review_queue": queue_rows,
+        "loan_profiles": loan_profiles_payload,
         "audit": audit_rows,
         "reviewer_note": note,
+        "queue_notes": queue_notes_payload,
+        "portfolio_brief": portfolio_brief,
+        "rag_corpus": rag_index.docs[:60],
         "explainability": top_imp,
+        "local_explanations": local_df.to_dict("records") if "local_df" in locals() and not local_df.empty else [],
         "counterfactuals": top_cf,
+        "fairness": fairness_df.to_dict("records") if not fairness_df.empty else [],
+        "error_summaries": error_summaries,
     }
+    _json_dump(payload, out / "dashboard_payload.json")
     (out / "dashboard.html").write_text(render_dashboard(payload))
 
     # ------------------------------------------------------------- runs log
@@ -780,11 +967,14 @@ def main(config_path: str, data_dir: str | None = None, output_dir: str | None =
     print("=" * 78)
 
     dashboard_file = (out / "dashboard.html").resolve()
-    if open_browser:
+    if serve:
+        from scripts.serve_dashboard import serve as serve_control_tower
+        serve_control_tower(config_path, port=port, open_browser=open_browser)
+    elif open_browser:
         try:
             import webbrowser
             webbrowser.open(dashboard_file.as_uri())
-            print(f"🚀 Automatically opened dashboard in your browser: {dashboard_file.as_uri()}")
+            print(f"Automatically opened dashboard in your browser: {dashboard_file.as_uri()}")
         except Exception:
             pass
 
@@ -795,5 +985,8 @@ if __name__ == "__main__":
     parser.add_argument("--data-dir", default=None, help="Optional override for input data directory")
     parser.add_argument("--output-dir", default=None, help="Optional override for output directory")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open dashboard in browser")
+    parser.add_argument("--serve", action="store_true", help="Serve dashboard + live RAG Copilot API on localhost")
+    parser.add_argument("--port", type=int, default=8050, help="Port when running with --serve")
     args = parser.parse_args()
-    main(args.config, data_dir=args.data_dir, output_dir=args.output_dir, open_browser=not args.no_browser)
+    main(args.config, data_dir=args.data_dir, output_dir=args.output_dir,
+         open_browser=not args.no_browser, serve=args.serve, port=args.port)

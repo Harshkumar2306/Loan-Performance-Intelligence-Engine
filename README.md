@@ -62,22 +62,25 @@ python3 scripts/make_demo_data.py --rows 16000
 ```
 
 ### 3. Run the Safety Checks (Test Suite)
-Runs all 58 tests to mathematically prove logic, anti-leakage gates, and environment isolation are bulletproof before executing the main engine:
+Runs the full verification suite (leakage gates, mathematical invariants, RAG/policy guardrails, Control Tower rendering, and end-to-end execution):
 ```bash
 python3 -m pytest tests/ -v
 ```
 
 ### 4. Ignite the Intelligence Engine
-Ingests the raw data, trains the multi-horizon models, simulates the stress scenarios, triggers the live AI reviewer, and generates the final Dashboard UI:
+Ingests the raw data, trains the multi-horizon models, simulates the stress scenarios, triggers the governed AI reviewer, and generates the Control Tower Dashboard UI:
 ```bash
 python3 scripts/run_pipeline.py
+# Optional: serve with Live RAG + LLM Copilot Q&A endpoint on localhost:8050
+python3 scripts/run_pipeline.py --serve
 ```
 > **Browser Auto-Launch:** Upon completion, the pipeline automatically opens `outputs/dashboard.html` in your default browser. To disable auto-opening, pass `--no-browser`.
 
-### 5. Run the LLM Governance Demo
-Run this standalone demo to see the AI reviewer interacting live in the terminal, proving it intercepts and rejects ungrounded hallucinations:
+### 5. Run the LLM Governance & RAG Demo
+Run this standalone demo to see grounded RAG retrieval, policy guardrail interception, and natural-language Q&A:
 ```bash
 python3 scripts/copilot_demo.py
+python3 scripts/copilot_demo.py --ask "Why was loan L000747 escalated?"
 ```
 
 ---
@@ -112,7 +115,7 @@ To enable live LLM synthesis:
 ```bash
 # Export your API key (Groq, OpenAI, or compatible endpoint):
 export OPENAI_API_KEY="gsk_..."
-export OPENAI_BASE_URL="https://api.groq.com/openai/v1"  # default is Groq Qwen 27B
+export OPENAI_BASE_URL="https://api.groq.com/openai/v1"  # default is Groq Llama 3.3 70B
 
 # Run the live interactive copilot demonstration:
 python scripts/copilot_demo.py --config config/default.yaml
